@@ -1,3 +1,5 @@
+import https from "node:https";
+
 export interface YouTubeChannelSnapshot {
   handle: string;
   youtubeChannelId: string;
@@ -52,10 +54,29 @@ export function parseIsoDurationSeconds(iso: string | null | undefined): number 
   return hours * 3600 + minutes * 60 + seconds;
 }
 
+function headShortsStatusNode(videoId: string): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const req = https.request(
+      `https://www.youtube.com/shorts/${encodeURIComponent(videoId)}`,
+      { method: "HEAD", maxHeaderSize: 65536, timeout: 8000 },
+      (res) => {
+        res.resume();
+        resolve(res.statusCode ?? 0);
+      }
+    );
+    req.on("timeout", () => {
+      req.destroy(new Error("HEAD /shorts request timed out"));
+    });
+    req.on("error", reject);
+    req.end();
+  });
+}
+
 /**
  * Determines whether a YouTube video is a Short.
  * Videos longer than 200s cannot be Shorts (allows buffer for 3:00 Shorts reported as 3:01).
  * For <= 200s, checks `HEAD /shorts/{id}` with manual redirect (200 = Short, 3xx = regular video),
+ * using node:https with 64KB maxHeaderSize (undici's 16KB default overflows on YouTube headers),
  * falling back to <= 60s on network failure.
  */
 export async function detectIsYouTubeShort(
@@ -69,12 +90,18 @@ export async function detectIsYouTubeShort(
   }
 
   try {
-    const res = await customFetch(`https://www.youtube.com/shorts/${videoId}`, {
-      method: "HEAD",
-      redirect: "manual",
-    });
-    if (res.status === 200) return true;
-    if (res.status >= 300 && res.status < 400) return false;
+    let status: number;
+    if (customFetch !== fetch) {
+      const res = await customFetch(`https://www.youtube.com/shorts/${videoId}`, {
+        method: "HEAD",
+        redirect: "manual",
+      });
+      status = res.status;
+    } else {
+      status = await headShortsStatusNode(videoId);
+    }
+    if (status === 200) return true;
+    if (status >= 300 && status < 400) return false;
   } catch {
     // Fallback to duration heuristic if HEAD check fails
   }
