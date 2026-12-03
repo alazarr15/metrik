@@ -54,14 +54,17 @@ export function parseIsoDurationSeconds(iso: string | null | undefined): number 
   return hours * 3600 + minutes * 60 + seconds;
 }
 
-function headShortsStatusNode(videoId: string): Promise<number> {
+function headShortsStatusNode(videoId: string): Promise<{ status: number; location: string | null }> {
   return new Promise((resolve, reject) => {
     const req = https.request(
       `https://www.youtube.com/shorts/${encodeURIComponent(videoId)}`,
       { method: "HEAD", maxHeaderSize: 65536, timeout: 8000 },
       (res) => {
         res.resume();
-        resolve(res.statusCode ?? 0);
+        resolve({
+          status: res.statusCode ?? 0,
+          location: typeof res.headers.location === "string" ? res.headers.location : null,
+        });
       }
     );
     req.on("timeout", () => {
@@ -75,9 +78,9 @@ function headShortsStatusNode(videoId: string): Promise<number> {
 /**
  * Determines whether a YouTube video is a Short.
  * Videos longer than 200s cannot be Shorts (allows buffer for 3:00 Shorts reported as 3:01).
- * For <= 200s, checks `HEAD /shorts/{id}` with manual redirect (200 = Short, 3xx = regular video),
+ * For <= 200s, checks `HEAD /shorts/{id}` with manual redirect (200 = Short, 3xx to /watch = regular video),
  * using node:https with 64KB maxHeaderSize (undici's 16KB default overflows on YouTube headers),
- * falling back to <= 60s on network failure.
+ * falling back to <= 60s on network failure or non-/watch redirects (e.g. consent pages on cloud IPs).
  */
 export async function detectIsYouTubeShort(
   videoId: string,
@@ -91,17 +94,23 @@ export async function detectIsYouTubeShort(
 
   try {
     let status: number;
+    let location: string | null = null;
     if (customFetch !== fetch) {
       const res = await customFetch(`https://www.youtube.com/shorts/${videoId}`, {
         method: "HEAD",
         redirect: "manual",
       });
       status = res.status;
+      location = res.headers.get("location");
     } else {
-      status = await headShortsStatusNode(videoId);
+      const res = await headShortsStatusNode(videoId);
+      status = res.status;
+      location = res.location;
     }
     if (status === 200) return true;
-    if (status >= 300 && status < 400) return false;
+    if (status >= 300 && status < 400 && (!location || location.includes("/watch"))) {
+      return false;
+    }
   } catch {
     // Fallback to duration heuristic if HEAD check fails
   }
@@ -267,6 +276,44 @@ export async function fetchYouTubeChannelData(
     if (!nextPageToken) break;
   }
 
+  // 2b. Fetch official Shorts playlist (`UUSH...`) via YouTube Data API v3.
+  // This is immune to cloud/datacenter IP redirects on youtube.com/shorts/*.
+  let knownShortIds: Set<string> | null = null;
+  if (chItem.id.startsWith("UC")) {
+    const shortsPlaylistId = `UUSH${chItem.id.slice(2)}`;
+    try {
+      const collectedShorts = new Set<string>();
+      let shortsPageToken: string | undefined;
+      for (let page = 0; page < maxPages; page++) {
+        const shortsUrl = new URL(`${YOUTUBE_API_BASE}/playlistItems`);
+        shortsUrl.searchParams.set("part", "contentDetails");
+        shortsUrl.searchParams.set("playlistId", shortsPlaylistId);
+        shortsUrl.searchParams.set("maxResults", "50");
+        if (shortsPageToken) {
+          shortsUrl.searchParams.set("pageToken", shortsPageToken);
+        }
+        shortsUrl.searchParams.set("key", apiKey);
+
+        const shortsData = await fetchJson(shortsUrl.toString(), customFetch);
+        const sItems = Array.isArray(shortsData.items) ? shortsData.items : [];
+        for (const sItem of sItems) {
+          const vid = (sItem as { contentDetails?: { videoId?: string } }).contentDetails?.videoId;
+          if (vid) collectedShorts.add(vid);
+        }
+
+        shortsPageToken =
+          typeof shortsData.nextPageToken === "string" && shortsData.nextPageToken
+            ? shortsData.nextPageToken
+            : undefined;
+        if (!shortsPageToken) break;
+      }
+      knownShortIds = collectedShorts;
+    } catch {
+      // Channel may not have a UUSH playlist; fall back to HEAD /shorts/{id}
+      knownShortIds = null;
+    }
+  }
+
   // 3. Batch-fetch video statistics in chunks of 50 (1 quota unit per batch)
   const videos: YouTubeVideoSnapshot[] = [];
   for (let i = 0; i < videoIds.length; i += 50) {
@@ -296,11 +343,11 @@ export async function fetchYouTubeChannelData(
       const publishedDate = new Date(v.snippet.publishedAt);
       if (Number.isNaN(publishedDate.getTime())) continue;
 
-      const isShort = await detectIsYouTubeShort(
-        v.id,
-        v.contentDetails?.duration,
-        customFetch
-      );
+      const seconds = parseIsoDurationSeconds(v.contentDetails?.duration);
+      const isShort =
+        knownShortIds !== null
+          ? (seconds === null || seconds <= 200) && knownShortIds.has(v.id)
+          : await detectIsYouTubeShort(v.id, v.contentDetails?.duration, customFetch);
 
       videos.push({
         youtubeVideoId: v.id,
