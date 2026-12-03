@@ -84,6 +84,23 @@ function extractInsightValue(
   return null;
 }
 
+function normalizePermalink(url: string | null | undefined): string | null {
+  if (!url) return null;
+  const full = url.startsWith("http") ? url : `https://www.facebook.com${url}`;
+  try {
+    const parsed = new URL(full);
+    return `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`.toLowerCase();
+  } catch {
+    return full.split("?")[0].replace(/\/+$/, "").toLowerCase();
+  }
+}
+
+function extractReelIdFromUrl(url: string | null | undefined): string | null {
+  if (!url) return null;
+  const match = /\/reel\/(\d+)/i.exec(url);
+  return match ? match[1] : null;
+}
+
 /**
  * Fetches Facebook Page metadata, feed Posts, and Reels via Meta Graph API.
  */
@@ -120,6 +137,7 @@ export async function fetchFacebookPageData(
   };
 
   const itemsById = new Map<string, FacebookItemSnapshot>();
+  const seenPermalinks = new Set<string>();
 
   // 2. Fetch Page Reels first (if endpoint is available)
   try {
@@ -170,6 +188,9 @@ export async function fetchFacebookPageData(
           ? r.permalink_url
           : `https://www.facebook.com${r.permalink_url}`
         : `https://www.facebook.com/reel/${r.id}`;
+
+      const normPermalink = normalizePermalink(permalink);
+      if (normPermalink) seenPermalinks.add(normPermalink);
 
       itemsById.set(r.id, {
         facebookItemId: r.id,
@@ -227,13 +248,22 @@ export async function fetchFacebookPageData(
     const pub = new Date(p.created_time);
     if (Number.isNaN(pub.getTime())) continue;
 
-    // Avoid overwriting if already captured as a Reel (or if permalink points to /reel/)
+    // Avoid overwriting if already captured as a Reel (by ID, /reel/{id}, or permalink)
     const isReelUrl = Boolean(p.permalink_url && p.permalink_url.includes("/reel/"));
     const firstUnderscore = p.id.indexOf("_");
     const shortObjectId = firstUnderscore !== -1 ? p.id.slice(firstUnderscore + 1) : p.id;
-    if (itemsById.has(p.id) || itemsById.has(shortObjectId)) {
+    const normPermalink = normalizePermalink(p.permalink_url);
+    const reelIdFromUrl = extractReelIdFromUrl(p.permalink_url);
+    if (
+      itemsById.has(p.id) ||
+      itemsById.has(shortObjectId) ||
+      (reelIdFromUrl && itemsById.has(reelIdFromUrl)) ||
+      (normPermalink && seenPermalinks.has(normPermalink))
+    ) {
       continue;
     }
+
+    if (normPermalink) seenPermalinks.add(normPermalink);
 
     itemsById.set(p.id, {
       facebookItemId: p.id,

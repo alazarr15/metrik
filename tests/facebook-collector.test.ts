@@ -58,6 +58,13 @@ describe("Facebook Graph API Collector", () => {
                 permalink_url: "https://www.facebook.com/reel/reel_1/",
               },
               {
+                // Duplicate of reel_1 with a different Story ID but matching permalink should also be deduplicated
+                id: "12345_story_999",
+                message: "BYD Leopard 5 Walkaround",
+                created_time: "2026-11-24T15:00:00+0000",
+                permalink_url: "https://www.facebook.com/reel/reel_1/",
+              },
+              {
                 id: "12345_post_2",
                 message: "Post with 0 reactions and no insights",
                 created_time: "2026-11-22T10:00:00+0000",
